@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Police SOS Dashboard</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+:root{--bg:#fff;--fg:#0b2265;--mut:#5b6785;--card:#eef2fa;--line:#c9d3ea}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1426;--fg:#e8edff;--mut:#9aa7c9;--card:#17203a;--line:#2a3558}}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);height:100vh;display:flex;flex-direction:column}
+header{padding:10px 16px;background:#001f5f;color:#fff;display:flex;gap:12px;align-items:center;justify-content:space-between}
+header b{font-size:18px}#conn{font-size:13px}
+#login{margin:80px auto;max-width:320px;text-align:center}#login input,#login button{width:100%;padding:12px;margin:6px 0;font-size:16px;border-radius:8px;border:1px solid var(--line)}
+#login button{background:#001f5f;color:#fff;border:0}
+#app{flex:1;display:none;min-height:0}#side{width:380px;overflow:auto;border-right:1px solid var(--line);padding:10px}#map{flex:1}
+.card{background:var(--card);border:2px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;cursor:pointer}
+.card.active{border-color:#c00000}.card.sel{outline:3px solid #2f6fed}.card.resolved,.card.stopped{opacity:.6}
+.card h3{margin:0 0 4px;font-size:16px}.card div{font-size:13px;color:var(--mut);margin:2px 0}
+.dev{font-size:13px;padding:6px 10px;margin-bottom:6px;border-radius:8px;background:var(--card);display:flex;justify-content:space-between}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#9aa7c9}.dot.on{background:#1b7f3a}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:#c00000;color:#fff}.card:not(.active) .tag{background:#6b7490}
+.card a,.card button{margin:6px 8px 0 0;font-size:13px;padding:6px 10px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--fg);text-decoration:none;cursor:pointer}
+#banner{display:none;background:#c00000;color:#fff;padding:8px 16px;font-weight:700}#app{flex-direction:row}
+@media(max-width:800px){#app{flex-direction:column-reverse}#side{width:100%;height:45%}}
+</style></head><body>
+<header><b>Police SOS Dashboard</b><span id="conn">offline</span></header>
+<div id="banner"></div>
+<div id="login"><h2>Police login</h2><input id="key" type="password" placeholder="Access key"><button id="go">Open dashboard</button><div id="err" style="color:#c00000"></div></div>
+<div id="app"><div id="side"><div id="devs"></div><div id="empty" style="color:var(--mut);padding:10px">No alerts yet.</div></div><div id="map"></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const $ = id => document.getElementById(id); let KEY = sessionStorage.getItem('key') || '', map, ac, sel = null, es;
+const devs = new Map(), alerts = new Map(), markers = new Map(), shown = new Set();
+const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x !== undefined) e.textContent = x; return e; };
+function beep() { try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); [0, .35, .7].forEach(d => { const o = ac.createOscillator(), g = ac.createGain(); o.frequency.value = 880; o.connect(g); g.connect(ac.destination); g.gain.value = .3; o.start(ac.currentTime + d); o.stop(ac.currentTime + d + .22); }); } catch (e) {} }
+const ago = t => { const s = Math.max(0, Math.round((Date.now() - t) / 1000)); return s < 60 ? s + 's ago' : Math.round(s / 60) + ' min ago'; };
+async function api(p, o = {}) { const r = await fetch(p, Object.assign({ headers: { 'x-key': KEY } }, o)); if (r.status === 401) throw new Error('auth'); if (!r.ok) throw new Error(r.status); return r.json(); }
+async function login() {
+  KEY = $('key').value || KEY; ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+  try { const list = await api('/api/alerts'); sessionStorage.setItem('key', KEY); $('login').style.display = 'none'; $('app').style.display = 'flex';
+    if (typeof L !== 'undefined') { map = L.map('map').setView([12.97, 77.59], 12); L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(map); } else { $('map').textContent = 'Map could not load (check internet). Use the Open in Google Maps links.'; $('map').style.padding = '20px'; }
+    list.forEach(a => { alerts.set(a.id, a); shown.add(a.id); }); try { (await api('/api/devices')).forEach(d => devs.set(d.id, d)); } catch (e) {} render(); connect(); setInterval(render, 1000);
+  } catch (e) { $('err').textContent = e.message === 'auth' ? 'Wrong key' : 'Cannot reach server'; }
+}
+function connect() { if (es) es.close(); es = new EventSource('/api/stream?key=' + encodeURIComponent(KEY));
+  es.onopen = () => { $('conn').textContent = 'LIVE'; api('/api/alerts').then(l => l.forEach(a => alerts.set(a.id, a))).catch(() => {}); };
+  es.onerror = () => $('conn').textContent = 'reconnecting…';
+  es.addEventListener('device', e => { const d = JSON.parse(e.data); devs.set(d.id, d); render(); });
+  es.addEventListener('alert', e => { const a = JSON.parse(e.data); const isNew = !shown.has(a.id); alerts.set(a.id, a);
+    if (isNew && a.status === 'active') { shown.add(a.id); beep(); const b = $('banner'); b.style.display = 'block'; b.textContent = 'NEW SOS ALERT' + (a.name ? ' from ' + a.name : '') + (a.station ? ' · ' + a.station : ''); setTimeout(() => b.style.display = 'none', 15000); sel = a.id; if (a.last && map) map.setView([a.last.lat, a.last.lng], 16); }
+    render(); }); }
+function render() {
+  const side = $('side'); const list = [...alerts.values()].sort((a, b) => (b.status === 'active') - (a.status === 'active') || b.updated - a.updated);
+  $('empty').style.display = list.length ? 'none' : 'block'; [...side.querySelectorAll('.card')].forEach(c => c.remove());
+  document.title = (list.some(a => a.status === 'active') ? '(!) ' : '') + 'Police SOS Dashboard';
+  const dv = $('devs'); dv.textContent = '';
+  [...devs.values()].forEach(d => { const on = d.lastSeen && Date.now() - d.lastSeen < 90000, r = el('div', 'dev'), l = el('span'); const dot = el('span', 'dot' + (on ? ' on' : '')); l.appendChild(dot); l.appendChild(document.createTextNode(`${d.id} · ${d.name || ''}`));
+    r.appendChild(l); r.appendChild(el('span', '', (on ? 'online' : d.lastSeen ? 'last seen ' + ago(d.lastSeen) : 'never seen') + (d.battery != null ? ` · ${d.battery}%` : ''))); dv.appendChild(r); });
+  list.forEach(a => { const c = el('div', 'card ' + (a.status === 'active' ? 'active' : 'stopped') + (a.id === sel ? ' sel' : '')); 
+    const h = el('h3', '', a.name || 'Unknown person'); h.appendChild(document.createTextNode(' ')); h.appendChild(el('span', 'tag', a.status.toUpperCase())); c.appendChild(h);
+    if (a.phone) c.appendChild(el('div', '', 'Phone: ' + a.phone));
+    c.appendChild(el('div', '', a.last ? (a.last.stale ? `LAST KNOWN location (band has no GPS lock) · ${ago(a.last.ts)}` : `Location ±${a.last.acc ?? '?'} m · updated ${ago(a.last.ts)}`) : 'Waiting for GPS fix…'));
+    c.appendChild(el('div', '', 'Source: ' + (a.source === 'band' ? 'Safe Band (' + (a.deviceId || '') + ')' : a.source === 'band-ble' ? 'Safe Band via phone Bluetooth' : 'Phone website') + (a.battery != null ? ` · band battery ${a.battery}%` : '')));
+    if (a.station) c.appendChild(el('div', '', `Nearest: ${a.station} (${a.distKm} km)`));
+    c.appendChild(el('div', '', 'Started ' + new Date(a.created).toLocaleTimeString()));
+    if (a.last) { const g = el('a', '', 'Open in Google Maps'); g.href = `https://www.google.com/maps?q=${a.last.lat},${a.last.lng}`; g.target = '_blank'; g.rel = 'noopener'; g.onclick = e => e.stopPropagation(); c.appendChild(g); }
+    if (a.status === 'active') { const b = el('button', '', 'Mark resolved'); b.onclick = async e => { e.stopPropagation(); try { await api(`/api/alert/${a.id}/resolve`, { method: 'POST' }); } catch (x) {} }; c.appendChild(b); }
+    c.onclick = () => { sel = a.id; if (a.last && map) map.setView([a.last.lat, a.last.lng], 17); render(); }; side.appendChild(c);
+    let m = markers.get(a.id); if (!a.last || !map) return;
+    if (!m) { m = { pin: L.circleMarker([0, 0], { radius: 9, color: '#fff', weight: 2, fillOpacity: 1 }).addTo(map), acc: L.circle([0, 0], { weight: 1 }).addTo(map), trail: L.polyline([], { weight: 3 }).addTo(map) }; markers.set(a.id, m); }
+    const col = a.status === 'active' ? '#c00000' : '#6b7490', ll = [a.last.lat, a.last.lng];
+    m.pin.setLatLng(ll).setStyle({ fillColor: col }); m.acc.setLatLng(ll).setRadius(a.last.acc || 0).setStyle({ color: col, fillColor: col, fillOpacity: .12 }); m.trail.setLatLngs(a.trail.map(p => [p.lat, p.lng])).setStyle({ color: col }); });
+}
+$('go').onclick = login; $('key').onkeydown = e => e.key === 'Enter' && login(); if (KEY) { $('key').value = KEY; login(); }
+</script></body></html>

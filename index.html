@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Safe Band SOS</title>
+<style>
+:root{--bg:#fff;--fg:#0b2265;--mut:#5b6785;--red:#c00000;--card:#eef2fa}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1426;--fg:#e8edff;--mut:#9aa7c9;--card:#17203a}}
+*{box-sizing:border-box}html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom);-webkit-user-select:none;user-select:none}
+h1{font-size:20px;margin:18px 0 4px}#loc{font-size:14px;color:var(--mut);min-height:20px;text-align:center}
+#enable{display:none;margin:10px;padding:10px 18px;border:0;border-radius:8px;background:var(--fg);color:var(--bg);font-size:16px}
+main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px}
+#wrap{position:relative;width:min(72vw,300px);aspect-ratio:1}
+#sos{width:100%;height:100%;border-radius:50%;border:0;background:var(--red);color:#fff;font-size:min(16vw,64px);font-weight:800;letter-spacing:2px;touch-action:none;-webkit-touch-callout:none;box-shadow:0 8px 28px #c0000066;cursor:pointer}
+#sos:active,#sos.hold{transform:scale(.97)}
+svg{position:absolute;inset:-10px;width:calc(100% + 20px);height:calc(100% + 20px);transform:rotate(-90deg);pointer-events:none}
+circle{fill:none;stroke-width:6}#ring{stroke:var(--fg);stroke-linecap:round}
+#hint{font-size:14px;color:var(--mut)}
+#st{font-size:17px;font-weight:700;text-align:center;max-width:90vw}#st.ok{color:#1b7f3a}#st.bad{color:var(--red)}
+#stop{display:none;padding:12px 22px;border:2px solid var(--fg);border-radius:10px;background:none;color:var(--fg);font-size:16px}
+details{width:min(92vw,420px);margin-bottom:14px;background:var(--card);border-radius:10px;padding:10px 14px;font-size:14px}
+input{width:100%;margin:6px 0;padding:9px;border-radius:8px;border:1px solid #9aa7c9;font-size:15px;background:var(--bg);color:var(--fg);-webkit-user-select:text;user-select:text}
+body.alert details{background:#a01010;color:#fff}body.alert{background:#7a0000;color:#fff}body.alert #hint,body.alert #loc{color:#ffd5d5}body.alert #stop{border-color:#fff;color:#fff}body.alert #st.ok{color:#9dffb8}
+</style></head><body>
+<h1>Safe Band · Emergency SOS</h1>
+<div id="loc">Starting location…</div>
+<button id="band" style="display:none;margin:6px;padding:10px 18px;border:2px solid var(--fg);border-radius:8px;background:none;color:var(--fg);font-size:15px">Connect Safe Band (Bluetooth)</button>
+<div id="bleSt" style="font-size:13px;color:var(--mut);text-align:center"></div>
+<button id="enable">Enable location (one time)</button>
+<main>
+ <div id="wrap"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="47" stroke="#0000" /><circle id="ring" cx="50" cy="50" r="47" stroke-dasharray="295.3" stroke-dashoffset="295.3"/></svg>
+ <button id="sos" aria-label="SOS. Press and hold for 3 seconds">SOS</button></div>
+ <div id="hint">Press and hold for 3 seconds</div>
+ <div id="st" role="status" aria-live="polite"></div>
+ <button id="stop">I am safe – stop sharing</button>
+</main>
+<details><summary>Your details (optional, saved once on this phone)</summary>
+ <input id="name" placeholder="Name" autocomplete="name"><input id="phone" placeholder="Phone number" inputmode="tel" autocomplete="tel"></details>
+<script>
+const HOLD_MS = 3000;       // hold time. Set to 0 for instant send on tap.
+const SEND_EVERY = 4000;    // live location update interval
+const $ = id => document.getElementById(id), LS = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} };
+let source = 'phone', fix = null, watchId = null, lowAcc = false, active = false, id = null, timer = null, sentTs = 0, wl = null, busy = false;
+$('name').value = LS('name') || ''; $('phone').value = LS('phone') || '';
+$('name').oninput = () => LS('name', $('name').value); $('phone').oninput = () => LS('phone', $('phone').value);
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
+
+// ---------- location: runs from page load so SOS never waits or asks ----------
+function locText() { return fix ? `Location ready · accuracy ±${Math.round(fix.acc)} m` : 'Getting location…'; }
+function onFix(p) { fix = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, ts: Date.now() };
+  if (!active) $('loc').textContent = locText(); if (active && Date.now() - sentTs > 1500) send(); }
+function onErr(e) {
+  if (e.code === 1) { $('loc').textContent = 'Location is blocked. Allow location for this site in browser settings.'; $('enable').style.display = 'none'; return; }
+  if (!lowAcc) { lowAcc = true; startWatch(); }                      // fall back to network location if GPS fails
+  if (!fix) $('loc').textContent = 'Waiting for GPS signal…';
+}
+function startWatch() {
+  if (!navigator.geolocation) { $('loc').textContent = 'This browser has no location support.'; return; }
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = navigator.geolocation.watchPosition(onFix, onErr, { enableHighAccuracy: !lowAcc, maximumAge: 0, timeout: 15000 });
+}
+async function init() {
+  if (!window.isSecureContext) { $('loc').textContent = 'Open this site over HTTPS, otherwise the browser blocks location.'; return; }
+  let s = 'prompt'; try { s = (await navigator.permissions.query({ name: 'geolocation' })).state; } catch (e) {}
+  if (s === 'granted') startWatch();
+  else if (s === 'denied') onErr({ code: 1 });
+  else { $('loc').textContent = 'Tap the button once to allow location'; $('enable').style.display = 'inline-block'; }
+  const r = LS('active'); if (r) { id = r; startAlert(true); }          // resume an alert after reload
+}
+$('enable').onclick = () => { $('enable').style.display = 'none'; startWatch(); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { if (active) getWL(); if (watchId !== null) startWatch(); } });
+
+// ---------- sending ----------
+async function send(ended) {
+  if (!id || busy && !ended) return; busy = true;
+  const body = { id, name: $('name').value.trim(), phone: $('phone').value.trim() };
+  body.source = source; if (fix) body.loc = { lat: fix.lat, lng: fix.lng, acc: fix.acc };
+  if (ended) body.ended = true;
+  const c = new AbortController(), to = setTimeout(() => c.abort(), 8000);
+  try {
+    const r = await fetch('/api/alert', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: c.signal, keepalive: true });
+    if (!r.ok) throw new Error(r.status);
+    sentTs = Date.now(); if (!ended) status(fix ? `Police alerted · live location sent (±${Math.round(fix.acc)} m) · ${new Date().toLocaleTimeString()}` : 'Police alerted · waiting for GPS fix…', 'ok');
+  } catch (e) { if (!ended) status('Sending… retrying (check internet)', 'bad'); setTimeout(() => { busy = false; if (active) send(); else if (ended === true) send(2); }, 1500); clearTimeout(to); return; }
+  clearTimeout(to); busy = false;
+}
+function status(t, c) { $('st').textContent = t; $('st').className = c || ''; }
+async function getWL() { try { if (navigator.wakeLock) wl = await navigator.wakeLock.request('screen'); } catch (e) {} }
+function startAlert(resume) {
+  active = true; if (!resume) { id = uid(); LS('active', id); }
+  document.body.classList.add('alert'); $('stop').style.display = 'inline-block'; $('hint').textContent = 'Alert active. Keep this page open.';
+  $('loc').textContent = ''; status('Sending alert to police…', 'bad');
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  if (watchId === null && window.isSecureContext) startWatch();
+  getWL(); send(); clearInterval(timer); timer = setInterval(() => send(), SEND_EVERY);
+}
+async function stopAlert() {
+  active = false; clearInterval(timer); await send(true); LS('active', null); id = null;
+  try { wl && wl.release(); } catch (e) {} document.body.classList.remove('alert'); $('stop').style.display = 'none';
+  $('hint').textContent = 'Press and hold for 3 seconds'; status('Sharing stopped.', ''); $('loc').textContent = locText();
+}
+$('stop').onclick = stopAlert;
+window.addEventListener('online', () => active && send());
+
+// ---------- Safe Band over Bluetooth (Web Bluetooth: Chrome on Android/desktop) ----------
+const BLE_SVC = '5afe0001-b1ad-4c0d-9f1e-0123456789ab', BLE_CHR = '5afe0002-b1ad-4c0d-9f1e-0123456789ab';  // must match band firmware
+let bleDev = null; const bleSt = t => $('bleSt').textContent = t;
+async function bleSetup() {
+  const srv = await bleDev.gatt.connect(), svc = await srv.getPrimaryService(BLE_SVC), ch = await svc.getCharacteristic(BLE_CHR);
+  await ch.startNotifications();
+  ch.addEventListener('characteristicvaluechanged', e => { const v = e.target.value.getUint8(0);
+    if (v === 1 && !active) { source = 'band-ble'; startAlert(); } });            // 1 = band detected the 3-second press
+  bleSt('Safe Band connected. Press the band button for 3 seconds to send SOS.');
+}
+async function bleReconnect(n = 0) { if (!bleDev) return; try { await bleSetup(); } catch (e) { bleSt('Band lost. Reconnecting…'); setTimeout(() => bleReconnect(n + 1), Math.min(10000, 1500 * (n + 1))); } }
+if (navigator.bluetooth) { $('band').style.display = 'inline-block';
+  $('band').onclick = async () => { try { bleDev = await navigator.bluetooth.requestDevice({ filters: [{ services: [BLE_SVC] }] });
+    bleDev.addEventListener('gattserverdisconnected', () => { bleSt('Band disconnected. Reconnecting…'); setTimeout(() => bleReconnect(), 1500); }); await bleSetup(); $('band').style.display = 'none'; }
+    catch (e) { bleSt('Band not connected: ' + e.message); } }; }
+
+// ---------- SOS hold button ----------
+const ring = $('ring'), sos = $('sos'); let t0 = 0, raf = 0, holding = false;
+function frame() { const p = Math.min(1, (performance.now() - t0) / HOLD_MS); ring.style.strokeDashoffset = 295.3 * (1 - p);
+  if (p >= 1) { holding = false; sos.classList.remove('hold'); if (!active) startAlert(); setTimeout(() => ring.style.strokeDashoffset = 295.3, 300); return; } raf = requestAnimationFrame(frame); }
+function down(e) { if (active || holding) return; e && e.preventDefault(); holding = true; sos.classList.add('hold'); t0 = performance.now();
+  if (HOLD_MS === 0) { holding = false; startAlert(); return; } raf = requestAnimationFrame(frame); }
+function up() { if (!holding) return; holding = false; cancelAnimationFrame(raf); sos.classList.remove('hold'); ring.style.strokeDashoffset = 295.3; }
+sos.addEventListener('pointerdown', down); ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => sos.addEventListener(t, up));
+sos.addEventListener('contextmenu', e => e.preventDefault());
+sos.addEventListener('keydown', e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) down(e); }); sos.addEventListener('keyup', up);
+init();
+</script></body></html>
